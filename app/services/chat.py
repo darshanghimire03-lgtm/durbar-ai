@@ -6,7 +6,6 @@ from urllib.parse import urlparse
 from app.llm import create_session
 from app.llm.base import LLMError, ToolResponse
 from app.llm.registry import ModelEntry, fallback_models
-from app.services.cards import intro_for
 from app.tools import HANDLERS
 from app.tools.base import ToolContext
 from app.utils.humanize import StreamCleaner, clean_reply
@@ -14,7 +13,6 @@ from app.utils.humanize import StreamCleaner, clean_reply
 logger = logging.getLogger(__name__)
 
 MAX_ROUNDS = 6
-MAX_REPLY_WITH_CARD = 160
 GIVE_UP_REPLY = "Sorry, I could not complete that request. Please try again."
 MAX_REPLY_IMAGES = 8
 IMAGE_MD = re.compile(r"!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
@@ -44,19 +42,8 @@ def status_for(name: str, args: Any) -> str:
     return STATUS_TEXT.get(name, "Working on it...")
 
 
-def final_reply(content: str, shown: dict | None) -> str:
-    reply = clean_reply(content)
-    if shown:
-        too_long = (
-            len(reply) > MAX_REPLY_WITH_CARD
-            or "\n" in reply
-            or "http://" in reply.lower()
-            or "https://" in reply.lower()
-        )
-        if not reply or too_long:
-            return intro_for(shown)
-        return reply
-    return reply or "Sorry, I could not answer that."
+def final_reply(content: str) -> str:
+    return clean_reply(content) or "Sorry, I could not answer that."
 
 
 def scrub_images(reply: str, allowed: set[str]) -> tuple[str, list[dict]]:
@@ -74,16 +61,12 @@ def scrub_images(reply: str, allowed: set[str]) -> tuple[str, list[dict]]:
     return re.sub(r"\n{3,}", "\n\n", out).strip(), kept
 
 
-async def _run_tool(call: Any, ctx: ToolContext, supports: set[str]) -> tuple[dict, dict | None, list[str]]:
+async def _run_tool(call: Any, ctx: ToolContext) -> tuple[dict, list[str]]:
     handler = HANDLERS.get(call.name)
     if handler is None:
-        return {"error": "Unknown tool"}, None, []
-
+        return {"error": "Unknown tool"}, []
     result = await handler(call.args if isinstance(call.args, dict) else {}, ctx)
-    shown = result.card if result.card and result.card.get("type") in supports else None
-    if shown:
-        return {**(result.brief or {"count": result.data.get("count")}), "cards_shown": True}, shown, result.images
-    return {**result.data, "cards_shown": False}, None, result.images
+    return result.data, result.images
 
 
 async def _converse(
@@ -91,12 +74,10 @@ async def _converse(
     system: str,
     history: list[dict],
     message: str,
-    supports: set[str],
     ctx: ToolContext,
     image: dict | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     session = create_session(entry, system, history, message, image)
-    cards: dict | None = None
     allowed_images: set[str] = set()
 
     for _ in range(MAX_ROUNDS):
@@ -118,12 +99,10 @@ async def _converse(
             yield {"type": "delta", "text": tail}
 
         if not calls:
-            reply, images = scrub_images(final_reply("".join(pieces), cards), allowed_images)
+            reply, images = scrub_images(final_reply("".join(pieces)), allowed_images)
             body: dict[str, Any] = {"type": "done", "reply": reply or "Sorry, I could not answer that."}
             if images:
                 body["images"] = images
-            if cards:
-                body["cards"] = cards
             yield body
             return
 
@@ -134,13 +113,11 @@ async def _converse(
         for call in calls:
             yield {"type": "status", "tool": call.name, "text": status_for(call.name, call.args)}
             try:
-                response, shown, tool_images = await _run_tool(call, ctx, supports)
+                response, tool_images = await _run_tool(call, ctx)
                 allowed_images.update(tool_images)
             except Exception:
                 logger.exception("Tool %s failed", call.name)
-                response, shown = {"error": "Failed to read data"}, None
-            if shown:
-                cards = shown
+                response = {"error": "Failed to read data"}
             results.append(ToolResponse(id=call.id, api_id=call.api_id, name=call.name, response=response))
         session.add_results(results)
 
@@ -152,7 +129,6 @@ async def answer_stream(
     system: str,
     history: list[dict],
     message: str,
-    supports: set[str],
     ctx: ToolContext,
     image: dict | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
@@ -160,7 +136,7 @@ async def answer_stream(
     last_error: LLMError | None = None
     for candidate in [entry, *fallback_models(entry, vision_only=image is not None)]:
         try:
-            async for event in _converse(candidate, system, history, message, supports, ctx, image):
+            async for event in _converse(candidate, system, history, message, ctx, image):
                 if event["type"] == "status":
                     steps.append(event["text"])
                 elif event["type"] == "done":
@@ -184,12 +160,11 @@ async def answer(
     system: str,
     history: list[dict],
     message: str,
-    supports: set[str],
     ctx: ToolContext,
     image: dict | None = None,
 ) -> dict[str, Any]:
     done: dict[str, Any] | None = None
-    async for event in answer_stream(entry, system, history, message, supports, ctx, image):
+    async for event in answer_stream(entry, system, history, message, ctx, image):
         if event["type"] == "done":
             done = event
     if done is None:

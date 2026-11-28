@@ -21,16 +21,12 @@ def all_models() -> list[ModelEntry]:
                    "gemini-3.5-flash-lite", "Fastest and cheapest Gemini 3.5", vision=True),
         ModelEntry("gemini-3.6-flash", "Gemini 3.6 Flash", "gemini",
                    "gemini-3.6-flash", "Smarter Gemini for harder questions", vision=True),
-        ModelEntry("or-gemma-4-26b", "Google Gemma 4 26B A4B (Free)", "openrouter",
-                   "google/gemma-4-26b-a4b-it:free", "Balanced Gemma model, via OpenRouter", vision=True),
     ]
 
 
 def _has_key(provider: str) -> bool:
     s = get_settings()
-    return bool(
-        {"groq": s.groq_api_key, "gemini": s.gemini_api_key, "openrouter": s.openrouter_api_key}.get(provider)
-    )
+    return bool({"groq": s.groq_api_key, "gemini": s.gemini_api_key}.get(provider))
 
 
 def available_models() -> list[ModelEntry]:
@@ -58,7 +54,7 @@ def fallback_models(entry: ModelEntry, limit: int = 2, vision_only: bool = False
     return [
         m
         for m in available_models()
-        if m.id != entry.id and m.provider != "openrouter" and (m.vision or not vision_only)
+        if m.id != entry.id and (m.vision or not vision_only)
     ][:limit]
 
 

@@ -10,8 +10,6 @@ class ToolContext:
 @dataclass
 class ToolResult:
     data: dict[str, Any]
-    brief: dict[str, Any] | None = None
-    card: dict[str, Any] | None = None
     images: list[str] = field(default_factory=list)
 
 

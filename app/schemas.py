@@ -9,7 +9,6 @@ class ChatRequest(BaseModel):
     message: Any = ""
     model: Any = None
     history: Any = None
-    cards_supported: Any = None
     user: Any = None
     id_token: Any = None
     today_bs: Any = None

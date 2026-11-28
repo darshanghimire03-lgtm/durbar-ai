@@ -9,10 +9,11 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-120b"
     gemini_api_key: str = ""
-    openrouter_api_key: str = ""
     default_model: str = ""
 
     firebase_database_url: str = ""
+    firebase_project_id: str = ""
+    firestore_database: str = "(default)"
     firebase_api_key: str = ""
     people_path: str = "users"
     instructions_path: str = "ai_instructions"

@@ -1,6 +1,5 @@
 from typing import Any
 
-from app.services import cards
 from app.services.firebase import get_app_update, search_events, search_national_days, search_posts
 from app.tools.base import ToolContext, ToolResult, definition
 from app.utils.text import BS_MONTHS, EVENT_TYPES, to_int
@@ -53,11 +52,7 @@ async def get_calendar_events(args: dict[str, Any], ctx: ToolContext) -> ToolRes
         subject=args.get("subject"),
         keyword=args.get("keyword"),
     )
-    return ToolResult(
-        data={"note": BS_NOTE, "count": len(events), "events": events[:40]},
-        brief={"note": BS_NOTE, "count": len(events)},
-        card=cards.events_card(events),
-    )
+    return ToolResult(data={"note": BS_NOTE, "count": len(events), "events": events[:40]})
 
 
 async def get_national_days(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -71,20 +66,14 @@ async def get_national_days(args: dict[str, Any], ctx: ToolContext) -> ToolResul
         }
         for n in days[:40]
     ]
-    return ToolResult(
-        data={"note": BS_NOTE, "count": len(days), "national_days": shown},
-        brief={"note": BS_NOTE, "count": len(days)},
-        card=cards.national_days_card(days),
-    )
+    return ToolResult(data={"note": BS_NOTE, "count": len(days), "national_days": shown})
 
 
 async def get_app_update_tool(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     update = await get_app_update()
     if not update:
         return ToolResult(data={"error": "No update info available"})
-    return ToolResult(
-        data=update, brief={"version_name": update["version_name"]}, card=cards.app_update_card(update)
-    )
+    return ToolResult(data=update)
 
 
 async def get_posts(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -104,8 +93,6 @@ async def get_posts(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
                 for p in posts
             ],
         },
-        brief={"count": len(posts)},
-        card=cards.posts_card(posts),
     )
 
 

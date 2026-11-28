@@ -5,37 +5,37 @@ from typing import Any
 
 from app.config import get_settings
 from app.core.http import get_client
+from app.services.firestore import fs_get, fs_keys
 from app.utils.text import (
-    BS_MONTHS, EVENT_TYPES, clean_url, first, has, match_key, norm, seg, to_int,
+    BS_MONTHS, EVENT_TYPES, clean_url, first, has, match_key, norm, to_int,
 )
 
-_cache: dict[str, tuple[float, Any]] = {}
-_CACHE_LIMIT = 200
+_rtdb_cache: dict[str, tuple[float, Any]] = {}
 
 
-async def db_get(path: str, *, shallow: bool = False, use_cache: bool = True) -> Any:
+async def rtdb_get(path: str) -> Any:
+    """Realtime Database read. Only app_update still lives there."""
     settings = get_settings()
     base = settings.firebase_database_url.rstrip("/")
     if not base:
         raise RuntimeError("FIREBASE_DATABASE_URL is not configured")
 
     url = f"{base}/{path}.json"
-    key = f"{url}?shallow={shallow}"
     ttl = settings.cache_ms / 1000
-    if use_cache and ttl > 0:
-        hit = _cache.get(key)
+    if ttl > 0:
+        hit = _rtdb_cache.get(url)
         if hit and time.monotonic() - hit[0] < ttl:
             return hit[1]
 
-    res = await get_client().get(url, params={"shallow": "true"} if shallow else None, timeout=10)
+    res = await get_client().get(url, timeout=10)
     if res.status_code != 200:
         raise RuntimeError(f"RTDB {res.status_code} on {path}")
     value = res.json()
 
-    if use_cache and ttl > 0:
-        _cache[key] = (time.monotonic(), value)
-        if len(_cache) > _CACHE_LIMIT:
-            _cache.pop(next(iter(_cache)))
+    if ttl > 0:
+        _rtdb_cache[url] = (time.monotonic(), value)
+        if len(_rtdb_cache) > 20:
+            _rtdb_cache.pop(next(iter(_rtdb_cache)))
     return value
 
 
@@ -51,9 +51,16 @@ def arr(node: Any) -> list[Any]:
     return [v for _, v in entries(node)]
 
 
+def size_of(node: Any) -> int:
+    if isinstance(node, (dict, list)):
+        return len(node)
+    if isinstance(node, (int, float)) and not isinstance(node, bool):
+        return int(node)
+    return 0
+
+
 async def list_keys(path: str) -> list[str]:
-    shallow = await db_get(path, shallow=True)
-    return list(shallow.keys()) if isinstance(shallow, dict) else []
+    return await fs_keys(path)
 
 
 def _millis_to_date(value: Any) -> str:
@@ -89,7 +96,7 @@ async def search_events(
     month_num = to_int(month) or None
     day_num = to_int(day) or None
 
-    year_data = await asyncio.gather(*(db_get(seg("calendar", y)) for y in years))
+    year_data = await asyncio.gather(*(fs_get(f"calendar/{y}") for y in years))
 
     found: list[dict] = []
     for year, data in zip(years, year_data):
@@ -134,7 +141,7 @@ async def search_events(
 
 
 async def search_national_days(month: Any = None, day: Any = None, keyword: str | None = None) -> list[dict]:
-    data = await db_get("calendar/national_day")
+    data = await fs_get("calendar/national_day")
     items: list[dict] = []
     for v in arr(data):
         if not isinstance(v, dict):
@@ -195,7 +202,7 @@ async def search_notes(
     if not key:
         return {"error": "Subject not found", "subjects": subjects}
 
-    data = await db_get(seg("units", key))
+    data = await fs_get(f"units/{key}")
     unit_entries = [(k, u) for k, u in entries(data) if isinstance(u, dict)]
     unit_names = [str(u.get("name") or "") for _, u in unit_entries]
     if unit_name:
@@ -224,7 +231,7 @@ async def search_notes(
 
 
 async def get_app_update() -> dict | None:
-    data = await db_get("app_update")
+    data = await rtdb_get("app_update")
     if not isinstance(data, dict):
         return None
     return {
@@ -237,7 +244,7 @@ async def get_app_update() -> dict | None:
 
 
 async def load_people() -> list[dict]:
-    data = await db_get(get_settings().people_path)
+    data = await fs_get(get_settings().people_path)
     return [
         {**u, "uid": u.get("uid") or key} for key, u in entries(data) if isinstance(u, dict)
     ]
@@ -246,7 +253,7 @@ async def load_people() -> list[dict]:
 async def get_person(uid: str) -> dict | None:
     if not uid or len(uid) > 128:
         return None
-    data = await db_get(f"{get_settings().people_path.strip('/')}/{seg(uid)}")
+    data = await fs_get(f"{get_settings().people_path.strip('/')}/{uid}")
     return {**data, "uid": uid} if isinstance(data, dict) else None
 
 
@@ -269,7 +276,7 @@ async def get_ai_instructions() -> str:
     if not path:
         return ""
     try:
-        data = await db_get(path)
+        data = await fs_get(path)
     except Exception:
         return ""
     lines = _flatten(data)[:20]
@@ -305,7 +312,7 @@ async def _people_or_empty() -> list[dict]:
 
 
 async def search_posts(keyword: str | None = None, author: str | None = None, limit: Any = None) -> list[dict]:
-    posts_data, people = await asyncio.gather(db_get("posts"), _people_or_empty())
+    posts_data, people = await asyncio.gather(fs_get("posts"), _people_or_empty())
     by_uid = {p["uid"]: p for p in people}
 
     posts: list[dict] = []
@@ -322,8 +329,8 @@ async def search_posts(keyword: str | None = None, author: str | None = None, li
                 "text": str(p.get("text") or "")[:400],
                 "posted_on": _millis_to_date(p.get("createdAt")) if p.get("createdAt") else "",
                 "created": to_int(p.get("createdAt")),
-                "likes": len(p.get("likes") or {}),
-                "comments": len(p.get("comments") or {}),
+                "likes": size_of(p.get("likes")),
+                "comments": size_of(p.get("comments")),
                 "image_urls": list(dict.fromkeys(u for u in images if u))[:4],
             }
         )

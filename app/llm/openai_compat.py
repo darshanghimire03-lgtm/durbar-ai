@@ -9,7 +9,6 @@ from app.tools import TOOL_DEFINITIONS
 from app.utils.text import to_int
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
 def _parse_args(raw: Any) -> dict[str, Any]:
@@ -34,7 +33,7 @@ def _user_content(message: str, image: dict | None) -> Any:
     ]
 
 
-class OpenAICompatSession(ChatSession):
+class GroqSession(ChatSession):
     def __init__(
         self, entry: ModelEntry, system: str, history: list[dict], message: str, image: dict | None = None
     ) -> None:
@@ -46,28 +45,19 @@ class OpenAICompatSession(ChatSession):
         ]
 
     def _request(self) -> tuple[str, dict[str, str], dict[str, Any], float]:
-        settings = get_settings()
         body: dict[str, Any] = {
             "model": self.entry.model,
             "messages": self.messages,
             "tools": TOOL_DEFINITIONS,
             "tool_choice": "auto",
             "max_tokens": 2500,
+            "temperature": 0.1,
             "stream": True,
         }
-        if self.entry.provider == "groq":
-            body["temperature"] = 0.1
-            if "gpt-oss" in self.entry.model:
-                body["reasoning_effort"] = "low"
-            headers = {"Authorization": f"Bearer {settings.groq_api_key}"}
-            return GROQ_URL, headers, body, 60
-
-        body["temperature"] = 0.2
-        headers = {
-            "Authorization": f"Bearer {settings.openrouter_api_key}",
-            "X-Title": "Durbar AI",
-        }
-        return OPENROUTER_URL, headers, body, 90
+        if "gpt-oss" in self.entry.model:
+            body["reasoning_effort"] = "low"
+        headers = {"Authorization": f"Bearer {get_settings().groq_api_key}"}
+        return GROQ_URL, headers, body, 60
 
     async def stream(self) -> AsyncIterator[StreamEvent]:
         url, headers, body, timeout = self._request()
@@ -75,7 +65,6 @@ class OpenAICompatSession(ChatSession):
 
         text_parts: list[str] = []
         slots: dict[int, dict[str, str]] = {}
-        reasoning: list[Any] = []
 
         async for chunk in stream_sse(url, headers, body, timeout):
             error = chunk.get("error")
@@ -104,10 +93,6 @@ class OpenAICompatSession(ChatSession):
                 if fn.get("arguments"):
                     slot["arguments"] += fn["arguments"]
 
-            details = delta.get("reasoning_details")
-            if isinstance(details, list):
-                reasoning.extend(details)
-
         if slots:
             raw_calls = [
                 {
@@ -122,8 +107,6 @@ class OpenAICompatSession(ChatSession):
                 "content": "".join(text_parts),
                 "tool_calls": raw_calls,
             }
-            if reasoning:
-                assistant["reasoning_details"] = reasoning
             self.messages.append(assistant)
             yield StreamEvent(
                 calls=[

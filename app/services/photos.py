@@ -9,7 +9,6 @@ from app.services.vision import fetch_image
 logger = logging.getLogger(__name__)
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 CONCURRENCY = 4
 TIME_BUDGET = 40.0
 CACHE_LIMIT = 300
@@ -62,36 +61,6 @@ async def _ask_gemini(model: str, image: dict[str, str]) -> str:
     return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
 
 
-async def _ask_openrouter(model: str, image: dict[str, str]) -> str:
-    payload = {
-        "model": model,
-        "temperature": 0,
-        "max_tokens": MAX_OUTPUT_TOKENS,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": PHOTO_PROMPT},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{image['mime_type']};base64,{image['data']}"},
-                    },
-                ],
-            }
-        ],
-    }
-    res = await get_client().post(
-        OPENROUTER_URL,
-        headers={"Authorization": f"Bearer {get_settings().openrouter_api_key}", "X-Title": "Durbar AI"},
-        json=payload,
-        timeout=60,
-    )
-    if res.status_code != 200:
-        raise RuntimeError(f"OpenRouter {res.status_code}")
-    choices = res.json().get("choices") or [{}]
-    return str((choices[0].get("message") or {}).get("content") or "").strip()
-
-
 async def read_photo(url: str) -> str | None:
     hit = _cache.get(url)
     if hit is not None:
@@ -103,12 +72,9 @@ async def read_photo(url: str) -> str | None:
 
     for entry in _vision_models():
         try:
-            if entry.provider == "gemini":
-                text = await _ask_gemini(entry.model, image)
-            elif entry.provider == "openrouter":
-                text = await _ask_openrouter(entry.model, image)
-            else:
+            if entry.provider != "gemini":
                 continue
+            text = await _ask_gemini(entry.model, image)
         except Exception as exc:
             logger.warning("Photo read failed on %s: %s", entry.id, exc)
             continue

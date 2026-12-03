@@ -5,7 +5,8 @@ from typing import Any
 
 from app.config import get_settings
 from app.core.http import get_client
-from app.services.firestore import fs_get, fs_keys
+from app.services.admin import admin_enabled, auth_headers
+from app.services.firestore import fs_get, fs_keys, project_id
 from app.utils.text import (
     BS_MONTHS, EVENT_TYPES, clean_url, first, has, match_key, norm, to_int,
 )
@@ -13,10 +14,19 @@ from app.utils.text import (
 _rtdb_cache: dict[str, tuple[float, Any]] = {}
 
 
+def _rtdb_base() -> str:
+    base = get_settings().firebase_database_url.strip().rstrip("/")
+    if base:
+        return base
+    pid = project_id()
+    if pid:
+        return f"https://{pid}-default-rtdb.firebaseio.com"
+    return ""
+
+
 async def rtdb_get(path: str) -> Any:
-    """Realtime Database read. Only app_update still lives there."""
     settings = get_settings()
-    base = settings.firebase_database_url.rstrip("/")
+    base = _rtdb_base()
     if not base:
         raise RuntimeError("FIREBASE_DATABASE_URL is not configured")
 
@@ -27,7 +37,9 @@ async def rtdb_get(path: str) -> Any:
         if hit and time.monotonic() - hit[0] < ttl:
             return hit[1]
 
-    res = await get_client().get(url, timeout=10)
+    res = await get_client().get(url, headers=await auth_headers(), timeout=10)
+    if res.status_code in (401, 403) and admin_enabled():
+        res = await get_client().get(url, headers=await auth_headers(True), timeout=10)
     if res.status_code != 200:
         raise RuntimeError(f"RTDB {res.status_code} on {path}")
     value = res.json()

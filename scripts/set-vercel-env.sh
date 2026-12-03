@@ -7,6 +7,10 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in ''|\#*) continue ;; esac
   key="${line%%=*}"
   value="${line#*=}"
+  case "$value" in
+    \'*\') value="${value#\'}"; value="${value%\'}" ;;
+    \"*\") value="${value#\"}"; value="${value%\"}" ;;
+  esac
   [ -z "$value" ] && { echo "skip $key (empty)"; continue; }
   for target in production preview development; do
     vercel env rm "$key" "$target" -y >/dev/null 2>&1 || true

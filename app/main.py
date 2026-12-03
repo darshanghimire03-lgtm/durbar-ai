@@ -12,6 +12,7 @@ from app.config import get_settings
 from app.core.errors import AppError
 from app.core.http import close_client
 from app.llm.registry import available_models
+from app.services.admin import admin_enabled
 
 settings = get_settings()
 logging.basicConfig(
@@ -25,10 +26,14 @@ logger = logging.getLogger("durbar")
 async def lifespan(_: FastAPI):
     names = ", ".join(m.id for m in available_models()) or "none"
     logger.info("Durbar AI %s started. Models: %s", __version__, names)
-    if not settings.firebase_database_url:
-        logger.warning("FIREBASE_DATABASE_URL is not set; app data tools will fail")
+    if admin_enabled():
+        logger.info("Firebase Admin service account loaded; full Firestore and Realtime Database read access")
+    elif settings.firebase_service_account_json:
+        logger.warning("FIREBASE_SERVICE_ACCOUNT_JSON is set but invalid; check that it is complete JSON or base64 of it")
     elif not settings.firebase_api_key:
-        logger.warning("FIREBASE_API_KEY is not set; the user id sent by the app is trusted without a token check")
+        logger.warning("FIREBASE_SERVICE_ACCOUNT_JSON is not set; app data tools will fail and user ids are not token-verified")
+    else:
+        logger.warning("FIREBASE_SERVICE_ACCOUNT_JSON is not set; reading with the public API key only")
     yield
     await close_client()
 

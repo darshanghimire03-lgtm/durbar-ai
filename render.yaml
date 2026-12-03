@@ -17,6 +17,8 @@ services:
         sync: false
       - key: DEFAULT_MODEL
         value: gemini-3.5-flash-lite
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
       - key: FIREBASE_DATABASE_URL
         sync: false
       - key: FIREBASE_PROJECT_ID

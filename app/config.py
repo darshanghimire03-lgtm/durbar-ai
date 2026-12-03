@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     default_model: str = ""
 
+    firebase_service_account_json: str = ""
     firebase_database_url: str = ""
     firebase_project_id: str = ""
     firestore_database: str = "(default)"

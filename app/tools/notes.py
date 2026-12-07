@@ -74,6 +74,7 @@ async def get_study_material(args: dict[str, Any], ctx: ToolContext) -> ToolResu
             shown_photos.extend(n["photos"])
             notes.append(
                 {
+                    "note_id": n["id"],
                     "title": n["title"],
                     "description": n["description"][:300],
                     "pdfs": [{"name": p["name"], "url": p["url"]} for p in n["pdfs"]],

@@ -21,15 +21,6 @@ def has(value: Any, query: Any) -> bool:
     return norm(query) in norm(value)
 
 
-def squash(value: Any) -> str:
-    return re.sub(r"[^a-z0-9\u0900-\u097f]+", "", norm(value))
-
-
-def same_subject(a: Any, b: Any) -> bool:
-    left = squash(a)
-    return bool(left) and left == squash(b)
-
-
 def seg(*parts: Any) -> str:
     return "/".join(quote(str(p), safe="") for p in parts)
 

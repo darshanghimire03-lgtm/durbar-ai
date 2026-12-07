@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 
 MAX_BYTES = 12 * 1024 * 1024
 MAX_PAGES = 300
+BOOK_MAX_BYTES = 40 * 1024 * 1024
+BOOK_MAX_PAGES = 700
+BOOK_PER_PDF_LIMIT = 12
 CACHE_LIMIT = 80
 CONCURRENCY = 5
 CHUNK_CHARS = 900
@@ -22,6 +25,7 @@ PER_PDF_LIMIT = 6
 TIME_BUDGET = 38.0
 
 _cache: dict[str, list[str]] = {}
+_inflight: dict[str, "asyncio.Future[list[str]]"] = {}
 
 STOP_WORDS = {
     "the", "and", "for", "with", "what", "which", "who", "how", "why", "when", "where",
@@ -30,29 +34,29 @@ STOP_WORDS = {
 }
 
 
-async def _download(url: str) -> bytes:
+async def _download(url: str, max_bytes: int = MAX_BYTES) -> bytes:
     chunks: list[bytes] = []
     size = 0
     async with get_client().stream("GET", url, timeout=20, follow_redirects=True) as res:
         if res.status_code != 200:
             raise RuntimeError(f"PDF {res.status_code}")
-        if int(res.headers.get("content-length") or 0) > MAX_BYTES:
+        if int(res.headers.get("content-length") or 0) > max_bytes:
             raise RuntimeError("PDF too large")
         async for chunk in res.aiter_bytes():
             size += len(chunk)
-            if size > MAX_BYTES:
+            if size > max_bytes:
                 raise RuntimeError("PDF too large")
             chunks.append(chunk)
     return b"".join(chunks)
 
 
-def _extract(data: bytes) -> list[str]:
+def _extract(data: bytes, max_pages: int = MAX_PAGES) -> list[str]:
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted:
         reader.decrypt("")
     pages: list[str] = []
     for index, page in enumerate(reader.pages):
-        if index >= MAX_PAGES:
+        if index >= max_pages:
             break
         try:
             text = page.extract_text() or ""
@@ -64,15 +68,39 @@ def _extract(data: bytes) -> list[str]:
     return pages
 
 
-async def read_pdf_pages(url: str) -> list[str]:
-    hit = _cache.get(url)
-    if hit is not None:
-        return hit
-    pages = await asyncio.to_thread(_extract, await _download(url))
+async def _load_pages(url: str, big: bool) -> list[str]:
+    data = await _download(url, BOOK_MAX_BYTES if big else MAX_BYTES)
+    pages = await asyncio.to_thread(_extract, data, BOOK_MAX_PAGES if big else MAX_PAGES)
     _cache[url] = pages
     if len(_cache) > CACHE_LIMIT:
         _cache.pop(next(iter(_cache)))
     return pages
+
+
+async def read_pdf_pages(url: str, big: bool = False) -> list[str]:
+    hit = _cache.get(url)
+    if hit is not None:
+        return hit
+    task = _inflight.get(url)
+    if task is None or task.done():
+        task = asyncio.ensure_future(_load_pages(url, big))
+        _inflight[url] = task
+        task.add_done_callback(lambda t, u=url: (_inflight.pop(u, None), t.exception() if not t.cancelled() else None))
+    # shield: if the caller times out, the download keeps going and fills the cache for the next question
+    return await asyncio.shield(task)
+
+
+def sample_text(pages: list[str], budget: int) -> str:
+    """Take text spread evenly over the whole document, so a summary covers the start, middle and end."""
+    filled = [(i, t) for i, t in enumerate(pages, 1) if t]
+    if not filled:
+        return ""
+    want = max(min(len(filled), budget // 700), 1)
+    if want < len(filled):
+        step = (len(filled) - 1) / max(want - 1, 1)
+        filled = [filled[round(k * step)] for k in range(want)] if want > 1 else [filled[0]]
+    per = max(budget // len(filled), 200)
+    return "\n".join(f"(page {i}) {t[:per]}" for i, t in filled)[:budget]
 
 
 def _stem(word: str) -> str:
@@ -101,7 +129,9 @@ def _chunk_pages(pages: list[str]) -> list[tuple[int, int, str]]:
     return out
 
 
-def _rank(docs: list[tuple[dict, list[str]]], query: str, budget: int) -> tuple[list[dict], bool]:
+def _rank(
+    docs: list[tuple[dict, list[str]]], query: str, budget: int, per_doc_limit: int = PER_PDF_LIMIT
+) -> tuple[list[dict], bool, int]:
     words = set(tokens(query))
     rows: list[dict[str, Any]] = []
     for doc_index, (f, pages) in enumerate(docs):
@@ -126,8 +156,10 @@ def _rank(docs: list[tuple[dict, list[str]]], query: str, budget: int) -> tuple[
             (1 + math.log(r["tf"][w])) * math.log(1 + total / (1 + df[w])) for w in words if r["tf"][w]
         )
         r["score"] = score + 2.0 * len(words & r["head"])
+        r["hits"] = sum(1 for w in words if r["tf"][w])
 
-    matched = any(r["score"] > 0 for r in rows)
+    matched = any(r["hits"] > 0 for r in rows)
+    best_hits = max((r["hits"] for r in rows), default=0)
     if matched:
         ordered = sorted(rows, key=lambda r: (-r["score"], r["doc"], r["page"], r["start"]))
     else:
@@ -139,7 +171,7 @@ def _rank(docs: list[tuple[dict, list[str]]], query: str, budget: int) -> tuple[
     for r in ordered:
         if used >= budget:
             break
-        if per_doc[r["doc"]] >= PER_PDF_LIMIT:
+        if per_doc[r["doc"]] >= per_doc_limit:
             continue
         if any(
             p["doc"] == r["doc"] and p["page"] == r["page"] and abs(p["start"] - r["start"]) < CHUNK_STEP
@@ -163,22 +195,25 @@ def _rank(docs: list[tuple[dict, list[str]]], query: str, budget: int) -> tuple[
         }
         for r in picked
     ]
-    return passages, matched
+    return passages, matched, best_hits
 
 
-async def crawl_pdfs(files: list[dict], query: str, budget: int) -> dict[str, Any]:
+async def crawl_pdfs(
+    files: list[dict], query: str, budget: int, time_budget: float = TIME_BUDGET
+) -> dict[str, Any]:
+    """Read the PDFs and return the best passages. A file dict with "big": True is a textbook (larger limits)."""
     gate = asyncio.Semaphore(CONCURRENCY)
 
     async def load(f: dict) -> list[str] | None:
         async with gate:
             try:
-                return await read_pdf_pages(f["url"])
-            except Exception:
-                logger.warning("PDF read failed: %s", f["name"])
+                return await read_pdf_pages(f["url"], bool(f.get("big")))
+            except Exception as exc:
+                logger.warning("PDF read failed: %s (%s)", f["name"], type(exc).__name__)
                 return None
 
     tasks = [asyncio.create_task(load(f)) for f in files]
-    done, pending = await asyncio.wait(tasks, timeout=TIME_BUDGET)
+    done, pending = await asyncio.wait(tasks, timeout=time_budget)
     for task in pending:
         task.cancel()
 
@@ -202,5 +237,6 @@ async def crawl_pdfs(files: list[dict], query: str, budget: int) -> dict[str, An
             stats["pdfs_read"] += 1
             docs.append((f, pages))
 
-    passages, matched = await asyncio.to_thread(_rank, docs, query, budget)
-    return {**stats, "matched": matched, "passages": passages}
+    limit = BOOK_PER_PDF_LIMIT if any(f.get("big") for f, _ in docs) else PER_PDF_LIMIT
+    passages, matched, best_hits = await asyncio.to_thread(_rank, docs, query, budget, limit)
+    return {**stats, "matched": matched, "best_hits": best_hits, "passages": passages}

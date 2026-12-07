@@ -83,6 +83,18 @@ def _millis_to_date(value: Any) -> str:
         return ""
 
 
+_PHOTO_KEYS = ("id", "photoUrl", "photo_url", "imageUrl", "photo", "image")
+
+
+def _photo_of(ev: dict) -> str:
+    """Photo link of a calendar event or national day (the app stores it as photoUrl)."""
+    for key in ("photoUrl", "photo_url", "imageUrl", "photo", "image"):
+        url = _url_of(ev.get(key))
+        if url:
+            return url
+    return ""
+
+
 def _on_day(ev: dict, container_month: int, day: int) -> bool:
     if ev.get("startMonth") is not None and ev.get("endMonth") is not None:
         start = to_int(ev["startMonth"]) * 100 + to_int(ev.get("startDay"))
@@ -132,10 +144,11 @@ async def search_events(
                         continue
                     if keyword and not (has(ev.get("title"), keyword) or has(ev.get("description"), keyword)):
                         continue
-                    rest = {k: v for k, v in ev.items() if k not in ("id", "photoUrl")}
+                    rest = {k: v for k, v in ev.items() if k not in _PHOTO_KEYS}
                     found.append(
                         {
                             "event_type": t,
+                            "photo_url": _photo_of(ev),
                             "bs_year": to_int(year),
                             "month": mn,
                             "month_name": BS_MONTHS[mn - 1] if 1 <= mn <= 12 else "",
@@ -169,11 +182,19 @@ async def search_national_days(month: Any = None, day: Any = None, keyword: str 
     data = await fs_get("calendar/national_day")
     items: list[dict] = []
     for path, v in _titled(data):
-        rest = {k: x for k, x in v.items() if k not in ("id", "photoUrl")}
+        rest = {k: x for k, x in v.items() if k not in _PHOTO_KEYS}
         key_match = re.match(r"^(\d{1,2})-(\d{1,2})$", path[-1]) if path else None
         m = to_int(first(rest.get("month"), key_match.group(1) if key_match else None))
         d = to_int(first(rest.get("day"), key_match.group(2) if key_match else None))
-        items.append({**rest, "month": m, "day": d, "month_name": BS_MONTHS[m - 1] if 1 <= m <= 12 else ""})
+        items.append(
+            {
+                **rest,
+                "photo_url": _photo_of(v),
+                "month": m,
+                "day": d,
+                "month_name": BS_MONTHS[m - 1] if 1 <= m <= 12 else "",
+            }
+        )
     if month:
         items = [n for n in items if to_int(n.get("month")) == to_int(month)]
     if day:
@@ -289,17 +310,17 @@ async def get_app_update() -> dict | None:
     }
 
 
-async def load_people(fresh: bool = False) -> list[dict]:
-    data = await fs_get(get_settings().people_path, use_cache=not fresh)
+async def load_people() -> list[dict]:
+    data = await fs_get(get_settings().people_path)
     return [
         {**u, "uid": u.get("uid") or key} for key, u in entries(data) if isinstance(u, dict)
     ]
 
 
-async def get_person(uid: str, fresh: bool = False) -> dict | None:
+async def get_person(uid: str) -> dict | None:
     if not uid or len(uid) > 128:
         return None
-    data = await fs_get(f"{get_settings().people_path.strip('/')}/{uid}", use_cache=not fresh)
+    data = await fs_get(f"{get_settings().people_path.strip('/')}/{uid}")
     return {**data, "uid": uid} if isinstance(data, dict) else None
 
 
@@ -346,9 +367,8 @@ async def search_people(
     subject: str | None = None,
     class_level: Any = None,
     section: Any = None,
-    fresh: bool = False,
 ) -> list[dict]:
-    people = await load_people(fresh)
+    people = await load_people()
     if role:
         people = [u for u in people if norm(u.get("role")) == norm(role)]
     if name:

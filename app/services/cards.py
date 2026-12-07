@@ -54,6 +54,7 @@ def events_card(events: list[dict]) -> dict | None:
                 "bs_year": ev.get("bs_year"),
                 "month": ev.get("month"),
                 "day": to_int(first(ev.get("day"), ev.get("startDay"))),
+                "photo_url": str(ev.get("photo_url") or ""),
             }
             for ev in events[:MAX_CARD_EVENTS]
         ],
@@ -73,6 +74,7 @@ def national_days_card(days: list[dict]) -> dict | None:
                 "month": to_int(n.get("month")),
                 "day": to_int(n.get("day")),
                 "date_text": bs_date_text(n.get("month"), n.get("day")),
+                "photo_url": str(n.get("photo_url") or ""),
             }
             for n in days[:MAX_CARD_EVENTS]
         ],

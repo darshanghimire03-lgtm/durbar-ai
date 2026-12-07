@@ -25,3 +25,15 @@ services:
         sync: false
       - key: FIREBASE_API_KEY
         sync: false
+      - key: ACCOUNT_BOOK_PDF
+        sync: false
+      - key: COMPUTER_BOOK_PDF
+        sync: false
+      - key: ECONOMICS_BOOK_PDF
+        sync: false
+      - key: SOCIAL_BOOK_PDF
+        sync: false
+      - key: NEPALI_BOOK_PDF
+        sync: false
+      - key: ENGLISH_BOOK_PDF
+        sync: false

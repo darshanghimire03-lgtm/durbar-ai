@@ -23,15 +23,14 @@ STATUS_TEXT = {
     "read_pdf_notes": "Reading all the PDF notes...",
     "read_note_photos": "Reading the note photos...",
     "get_study_material": "Looking up study material...",
-    "inspect_note": "Reading the note and its PDF...",
-    "update_note": "Saving the note...",
-    "delete_note": "Checking the note to delete...",
-    "set_moderator": "Updating the moderator role...",
     "get_calendar_events": "Checking the school calendar...",
     "get_national_days": "Checking national days...",
     "get_people": "Looking up people...",
     "get_posts": "Checking the latest posts...",
     "get_app_update": "Checking the latest app update...",
+    "read_syllabus_book": "Checking the syllabus book...",
+    "summarize_note": "Reading and summarizing the note...",
+    "summarize_youtube": "Watching and summarizing the video...",
 }
 
 

@@ -1,5 +1,6 @@
 from typing import Any
 
+from app.services.cards import event_date_text, time_text
 from app.services.firebase import get_app_update, search_events, search_national_days, search_posts
 from app.tools.base import ToolContext, ToolResult, definition
 from app.utils.text import BS_MONTHS, EVENT_TYPES, to_int
@@ -10,7 +11,8 @@ DEFINITIONS = [
     definition(
         "get_calendar_events",
         "Read the Durbar school calendar (Bikram Sambat dates). Use for exam schedules, tests, festivals, "
-        "school events, emergencies and vacations. For exam questions use type exam.",
+        "school events, emergencies and vacations, for a specific day, month or named event. Each event can "
+        "have a photo_url to show. For exam questions use type exam.",
         {
             "type": {"type": "string", "enum": EVENT_TYPES, "description": "Event type. Omit to search all types."},
             "bs_year": {"type": "integer", "description": "BS year, e.g. 2083. Omit to search the latest years."},
@@ -52,7 +54,12 @@ async def get_calendar_events(args: dict[str, Any], ctx: ToolContext) -> ToolRes
         subject=args.get("subject"),
         keyword=args.get("keyword"),
     )
-    return ToolResult(data={"note": BS_NOTE, "count": len(events), "events": events[:40]})
+    shown = [{**ev, "date_text": event_date_text(ev), "time_text": time_text(ev)} for ev in events[:40]]
+    photos = [ev["photo_url"] for ev in shown if ev.get("photo_url")]
+    data: dict = {"note": BS_NOTE, "count": len(events), "events": shown}
+    if photos:
+        data["photo_note"] = "Events with a photo_url have a photo. Show it under that event as ![title](photo_url)."
+    return ToolResult(data=data, images=photos[:8])
 
 
 async def get_national_days(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -63,10 +70,12 @@ async def get_national_days(args: dict[str, Any], ctx: ToolContext) -> ToolResul
             "description": n.get("description"),
             "month_name": BS_MONTHS[to_int(n.get("month")) - 1] if 1 <= to_int(n.get("month")) <= 12 else "",
             "day": n.get("day"),
+            "photo_url": n.get("photo_url") or "",
         }
         for n in days[:40]
     ]
-    return ToolResult(data={"note": BS_NOTE, "count": len(days), "national_days": shown})
+    photos = [n["photo_url"] for n in shown if n["photo_url"]]
+    return ToolResult(data={"note": BS_NOTE, "count": len(days), "national_days": shown}, images=photos[:8])
 
 
 async def get_app_update_tool(args: dict[str, Any], ctx: ToolContext) -> ToolResult:

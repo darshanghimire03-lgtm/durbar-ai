@@ -10,14 +10,17 @@ from app.core.errors import AppError
 from app.core.rate_limit import client_ip, rate_limit
 from app.llm.base import LLMError
 from app.llm.registry import ModelEntry, available_models, default_model, find_model, public_model, vision_model
-from app.schemas import ChatRequest
+from app.schemas import ChatRequest, NoteSummaryRequest, VideoSummaryRequest
 from app.services.chat import answer, answer_stream
 from app.services.firebase import get_ai_instructions
 from app.services.guard import MOCK_REPLY, is_mock_request
 from app.services.identity import Identity, resolve_identity
 from app.services.prompt import build_system_message
+from app.services.summarize import find_notes, summarize_note
+from app.services.youtube import YouTubeError, find_youtube_links, summarize_video
 from app.services.vision import DEFAULT_IMAGE_MESSAGE, IMAGE_NOTE, fetch_image
 from app.tools.base import ToolContext
+from app.utils.text import truthy
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -102,6 +105,9 @@ async def _prepare(body: ChatRequest, request: Request) -> Prepared:
         system = build_system_message(body.today_bs, identity, standing)
         if image:
             system = f"{system}\n{IMAGE_NOTE}"
+        links = find_youtube_links(message)
+        if links:
+            system = f"{system}\nThe user's message has YouTube link(s): {', '.join(links)}. Call summarize_youtube for each one."
 
     return Prepared(
         entry=entry,
@@ -184,3 +190,43 @@ async def chat_stream(body: ChatRequest, request: Request) -> StreamingResponse:
             "Connection": "keep-alive",
         },
     )
+
+
+def _text(value: Any, limit: int = 200) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+@router.post("/summarize/note", dependencies=[Depends(rate_limit)])
+async def summarize_note_route(body: NoteSummaryRequest) -> JSONResponse:
+    """Short summary of one note. Send note_id (or keyword to search by title)."""
+    notes, error = await find_notes(
+        _text(body.note_id, 128), _text(body.subject), _text(body.unit_name), _text(body.keyword)
+    )
+    if error:
+        raise AppError(404, error)
+    try:
+        result = await summarize_note(
+            notes[0], include_videos=truthy(body.include_videos), language=_text(body.language, 30)
+        )
+    except LLMError as exc:
+        status, message = _failure(exc)
+        raise AppError(status, message) from exc
+    if len(notes) > 1:
+        result["other_matches"] = [{"note_id": n["id"], "title": n["title"], "subject": n["subject"]} for n in notes[1:]]
+    return JSONResponse(result)
+
+
+@router.post("/summarize/youtube", dependencies=[Depends(rate_limit)])
+async def summarize_youtube_route(body: VideoSummaryRequest) -> JSONResponse:
+    """Short summary of a public YouTube video, read by Gemini."""
+    url = _text(body.url, 300)
+    if not url:
+        raise AppError(400, "url is required")
+    try:
+        result = await summarize_video(url, _text(body.focus), _text(body.language, 30))
+    except YouTubeError as exc:
+        raise AppError(400, str(exc)) from exc
+    except LLMError as exc:
+        status, message = _failure(exc)
+        raise AppError(status, message) from exc
+    return JSONResponse(result)

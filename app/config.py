@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,6 +20,15 @@ class Settings(BaseSettings):
     people_path: str = "users"
     instructions_path: str = "ai_instructions"
     cache_ms: int = 20000
+
+    youtube_model: str = ""
+
+    account_book_pdf: str = ""
+    computer_book_pdf: str = ""
+    economics_book_pdf: str = Field("", validation_alias=AliasChoices("economics_book_pdf", "economic_book_pdf"))
+    social_book_pdf: str = ""
+    nepali_book_pdf: str = ""
+    english_book_pdf: str = ""
 
     rate_limit_per_minute: int = 15
     cors_origins: str = "*"

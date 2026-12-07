@@ -1,3 +1,4 @@
+import asyncio
 import re
 import time
 from datetime import datetime
@@ -12,6 +13,7 @@ _cache: dict[str, tuple[float, Any]] = {}
 _CACHE_LIMIT = 200
 PAGE_SIZE = 300
 MAX_PAGES = 20
+FRACTION = re.compile(r"(\.\d{6})\d+")
 
 
 def project_id() -> str:
@@ -23,7 +25,7 @@ def project_id() -> str:
     return match.group(1) if match else ""
 
 
-def _base() -> str:
+def _root() -> str:
     pid = project_id()
     if not pid:
         raise RuntimeError("Firebase project id is not configured")
@@ -39,10 +41,11 @@ async def _headers(force: bool = False) -> dict[str, str]:
     return headers
 
 
-async def _http_get(url: str, params: dict[str, Any] | None = None) -> Any:
-    res = await get_client().get(url, params=params, headers=await _headers(), timeout=12)
+async def _request(method: str, url: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
+    client = get_client()
+    res = await client.request(method, url, params=params, json=body, headers=await _headers(), timeout=15)
     if res.status_code in (401, 403) and admin_enabled():
-        res = await get_client().get(url, params=params, headers=await _headers(True), timeout=12)
+        res = await client.request(method, url, params=params, json=body, headers=await _headers(True), timeout=15)
     return res
 
 
@@ -56,7 +59,8 @@ def _error_text(res: Any) -> str:
 
 def _timestamp_ms(value: str) -> int:
     try:
-        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+        cleaned = FRACTION.sub(r"\1", value.replace("Z", "+00:00"))
+        return int(datetime.fromisoformat(cleaned).timestamp() * 1000)
     except ValueError:
         return 0
 
@@ -99,7 +103,7 @@ def _doc_id(doc: dict) -> str:
 
 
 def _url(segments: list[str]) -> str:
-    return f"{_base()}/" + "/".join(quote(s, safe="") for s in segments)
+    return f"{_root()}/" + "/".join(quote(s, safe="") for s in segments)
 
 
 async def _list_collection(segments: list[str], names_only: bool = False) -> list[dict]:
@@ -112,7 +116,7 @@ async def _list_collection(segments: list[str], names_only: bool = False) -> lis
             params["pageToken"] = token
         if names_only:
             params["mask.fieldPaths"] = "_"
-        res = await _http_get(url, params)
+        res = await _request("GET", url, params)
         if res.status_code == 404:
             return docs
         if res.status_code != 200:
@@ -126,13 +130,37 @@ async def _list_collection(segments: list[str], names_only: bool = False) -> lis
 
 
 async def _get_document(segments: list[str]) -> dict | None:
-    res = await _http_get(_url(segments))
+    res = await _request("GET", _url(segments))
     if res.status_code == 404:
         return None
     if res.status_code != 200:
         raise RuntimeError(f"Firestore {res.status_code} on {'/'.join(segments)}: {_error_text(res)}")
     body = res.json()
     return body if isinstance(body, dict) else None
+
+
+async def _subcollection_ids(segments: list[str]) -> list[str]:
+    ids: list[str] = []
+    token = ""
+    for _ in range(5):
+        body: dict[str, Any] = {"pageSize": 100}
+        if token:
+            body["pageToken"] = token
+        res = await _request("POST", f"{_url(segments)}:listCollectionIds", body=body)
+        if res.status_code != 200:
+            break
+        data = res.json()
+        ids.extend(str(i) for i in data.get("collectionIds") or [])
+        token = data.get("nextPageToken") or ""
+        if not token:
+            break
+    return ids
+
+
+async def _collection_node(segments: list[str]) -> dict[str, Any] | None:
+    docs = await _list_collection(segments)
+    out = {_doc_id(d): decode_fields(d.get("fields")) for d in docs if d.get("fields")}
+    return out or None
 
 
 def _split(path: str) -> list[str]:
@@ -148,28 +176,56 @@ def _step(node: Any, part: str) -> Any:
 
 
 async def _resolve(parts: list[str]) -> Any:
-    if len(parts) == 1:
-        docs = await _list_collection(parts)
-        return {_doc_id(d): decode_fields(d.get("fields")) for d in docs} or None
+    if len(parts) % 2 == 1:
+        return await _collection_node(parts)
 
     raw = await _get_document(parts[:2])
     node: Any = decode_fields(raw.get("fields")) if raw else {}
+    base: list[str] | None = parts[:2]
     rest = parts[2:]
+
     if not rest:
-        return node if raw else None
-
-    if rest[0] not in node:
-        sub = await _list_collection([parts[0], parts[1], rest[0]])
-        node = {_doc_id(d): decode_fields(d.get("fields")) for d in sub}
-        rest = rest[1:]
-        if not node:
+        if node:
+            return node
+        names = await _subcollection_ids(parts[:2])
+        if not names:
             return None
+        loaded = await asyncio.gather(*(_collection_node(parts[:2] + [n]) for n in names))
+        merged = {n: v for n, v in zip(names, loaded) if v}
+        return merged or None
 
-    for part in rest:
+    while rest:
+        part = rest[0]
+        rest = rest[1:]
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+            base = base + [part] if base is not None and len(base) % 2 == 1 else None
+            continue
+        if base is not None and len(base) % 2 == 0:
+            base = base + [part]
+            node = await _collection_node(base)
+            if node is None:
+                return None
+            continue
         node = _step(node, part)
+        base = None
         if node is None:
             return None
     return node
+
+
+def _remember(key: str, value: Any) -> None:
+    _cache[key] = (time.monotonic(), value)
+    if len(_cache) > _CACHE_LIMIT:
+        _cache.pop(next(iter(_cache)))
+
+
+def _recall(key: str) -> Any:
+    ttl = get_settings().cache_ms / 1000
+    hit = _cache.get(key)
+    if ttl > 0 and hit and time.monotonic() - hit[0] < ttl:
+        return hit
+    return None
 
 
 async def fs_get(path: str, *, use_cache: bool = True) -> Any:
@@ -177,33 +233,68 @@ async def fs_get(path: str, *, use_cache: bool = True) -> Any:
     if not parts:
         return None
 
-    ttl = get_settings().cache_ms / 1000
     key = f"get:{project_id()}:{'/'.join(parts)}"
-    if use_cache and ttl > 0:
-        hit = _cache.get(key)
-        if hit and time.monotonic() - hit[0] < ttl:
+    if use_cache:
+        hit = _recall(key)
+        if hit:
             return hit[1]
 
     value = await _resolve(parts)
 
-    if use_cache and ttl > 0:
-        _cache[key] = (time.monotonic(), value)
-        if len(_cache) > _CACHE_LIMIT:
-            _cache.pop(next(iter(_cache)))
+    if use_cache and get_settings().cache_ms > 0:
+        _remember(key, value)
     return value
 
 
 async def fs_keys(path: str) -> list[str]:
     parts = _split(path)
     if len(parts) == 1:
-        ttl = get_settings().cache_ms / 1000
         key = f"keys:{project_id()}:{parts[0]}"
-        hit = _cache.get(key)
-        if hit and ttl > 0 and time.monotonic() - hit[0] < ttl:
+        hit = _recall(key)
+        if hit:
             return hit[1]
         names = [_doc_id(d) for d in await _list_collection(parts, names_only=True)]
-        if ttl > 0:
-            _cache[key] = (time.monotonic(), names)
+        if get_settings().cache_ms > 0:
+            _remember(key, names)
         return names
     node = await fs_get(path)
     return list(node.keys()) if isinstance(node, dict) else []
+
+
+async def fs_query(
+    collection: str,
+    order_by: str | None = None,
+    descending: bool = True,
+    limit: int = 50,
+    *,
+    use_cache: bool = True,
+) -> list[dict[str, Any]]:
+    name = _split(collection)[-1]
+    key = f"query:{project_id()}:{name}:{order_by}:{descending}:{limit}"
+    if use_cache:
+        hit = _recall(key)
+        if hit:
+            return hit[1]
+
+    query: dict[str, Any] = {"from": [{"collectionId": name}], "limit": max(1, min(int(limit), 500))}
+    if order_by:
+        query["orderBy"] = [
+            {"field": {"fieldPath": order_by}, "direction": "DESCENDING" if descending else "ASCENDING"}
+        ]
+    res = await _request("POST", f"{_root()}:runQuery", body={"structuredQuery": query})
+    if res.status_code != 200:
+        raise RuntimeError(f"Firestore {res.status_code} on query {name}: {_error_text(res)}")
+
+    rows: list[dict[str, Any]] = []
+    body = res.json()
+    for item in body if isinstance(body, list) else []:
+        doc = item.get("document") if isinstance(item, dict) else None
+        if not isinstance(doc, dict):
+            continue
+        row = decode_fields(doc.get("fields"))
+        row["_id"] = _doc_id(doc)
+        rows.append(row)
+
+    if use_cache and get_settings().cache_ms > 0:
+        _remember(key, rows)
+    return rows

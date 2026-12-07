@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -6,7 +7,7 @@ from typing import Any
 from app.config import get_settings
 from app.core.http import get_client
 from app.services.admin import admin_enabled, auth_headers
-from app.services.firestore import fs_get, fs_keys, project_id
+from app.services.firestore import fs_get, fs_keys, fs_query, project_id
 from app.utils.text import (
     BS_MONTHS, EVENT_TYPES, clean_url, first, has, match_key, norm, to_int,
 )
@@ -152,15 +153,27 @@ async def search_events(
     return sorted(found, key=sort_key)
 
 
+def _titled(node: Any, path: tuple[str, ...] = (), depth: int = 0) -> list[tuple[tuple[str, ...], dict]]:
+    if depth > 5:
+        return []
+    if isinstance(node, dict):
+        if isinstance(node.get("title"), str):
+            return [(path, node)]
+        return [hit for k, v in node.items() for hit in _titled(v, path + (str(k),), depth + 1)]
+    if isinstance(node, list):
+        return [hit for i, v in enumerate(node) for hit in _titled(v, path + (str(i),), depth + 1)]
+    return []
+
+
 async def search_national_days(month: Any = None, day: Any = None, keyword: str | None = None) -> list[dict]:
     data = await fs_get("calendar/national_day")
     items: list[dict] = []
-    for v in arr(data):
-        if not isinstance(v, dict):
-            continue
+    for path, v in _titled(data):
         rest = {k: x for k, x in v.items() if k not in ("id", "photoUrl")}
-        m = to_int(rest.get("month"))
-        items.append({**rest, "month_name": BS_MONTHS[m - 1] if 1 <= m <= 12 else ""})
+        key_match = re.match(r"^(\d{1,2})-(\d{1,2})$", path[-1]) if path else None
+        m = to_int(first(rest.get("month"), key_match.group(1) if key_match else None))
+        d = to_int(first(rest.get("day"), key_match.group(2) if key_match else None))
+        items.append({**rest, "month": m, "day": d, "month_name": BS_MONTHS[m - 1] if 1 <= m <= 12 else ""})
     if month:
         items = [n for n in items if to_int(n.get("month")) == to_int(month)]
     if day:
@@ -170,11 +183,18 @@ async def search_national_days(month: Any = None, day: Any = None, keyword: str 
     return sorted(items, key=lambda n: to_int(n.get("month")) * 100 + to_int(n.get("day")))
 
 
+def _url_of(value: Any) -> str:
+    if isinstance(value, dict):
+        return clean_url(first(value.get("url"), value.get("photoUrl"), value.get("imageUrl")))
+    return clean_url(value)
+
+
 def _normalize_note(key: str, n: dict) -> dict:
     return {
         "id": str(n.get("id") or key),
         "title": str(n.get("title") or ""),
         "description": str(n.get("description") or ""),
+        "created_at": _millis_to_date(n.get("createdAt")) if n.get("createdAt") else "",
         "pdfs": [
             {
                 "name": str(p.get("name") or "document"),
@@ -184,11 +204,7 @@ def _normalize_note(key: str, n: dict) -> dict:
             for p in arr(n.get("pdfs"))
             if isinstance(p, dict) and clean_url(p.get("url"))
         ],
-        "photos": [
-            u
-            for u in (clean_url(p.get("url") if isinstance(p, dict) else p) for p in arr(n.get("photos")))
-            if u
-        ],
+        "photos": [u for u in (_url_of(p) for p in arr(n.get("photos"))) if u],
         "youtube": [
             {
                 "url": clean_url(y.get("url")),
@@ -199,6 +215,24 @@ def _normalize_note(key: str, n: dict) -> dict:
             if isinstance(y, dict) and clean_url(y.get("url"))
         ],
     }
+
+
+async def _load_unit_items(key: str) -> list[tuple[str, dict]]:
+    items = await fs_get(f"units/{key}/unitItems")
+    if not isinstance(items, dict) or not items:
+        data = await fs_get(f"units/{key}")
+        items = data.get("unitItems") if isinstance(data, dict) and isinstance(data.get("unitItems"), dict) else data
+    return [(k, u) for k, u in entries(items) if isinstance(u, dict)]
+
+
+async def _unit_notes(key: str, unit_key: str, unit: dict) -> list[tuple[str, dict]]:
+    node = unit.get("notes")
+    if not isinstance(node, (dict, list)) or not node:
+        try:
+            node = await fs_get(f"units/{key}/unitItems/{unit_key}/notes")
+        except Exception:
+            node = None
+    return [(k, n) for k, n in entries(node) if isinstance(n, dict)]
 
 
 async def search_notes(
@@ -214,18 +248,18 @@ async def search_notes(
     if not key:
         return {"error": "Subject not found", "subjects": subjects}
 
-    data = await fs_get(f"units/{key}")
-    unit_entries = [(k, u) for k, u in entries(data) if isinstance(u, dict)]
+    unit_entries = await _load_unit_items(key)
     unit_names = [str(u.get("name") or "") for _, u in unit_entries]
     if unit_name:
         unit_entries = [(k, u) for k, u in unit_entries if has(u.get("name"), unit_name)]
 
     unit_cap = None if full else 20
     note_cap = None if full else 10
+    chosen = unit_entries[:unit_cap]
+    note_lists = await asyncio.gather(*(_unit_notes(key, k, u) for k, u in chosen))
 
     units: list[dict] = []
-    for u_key, u in unit_entries[:unit_cap]:
-        note_entries = [(k, n) for k, n in entries(u.get("notes")) if isinstance(n, dict)]
+    for (u_key, u), note_entries in zip(chosen, note_lists):
         if keyword:
             note_entries = [
                 (k, n) for k, n in note_entries if has(n.get("title"), keyword) or has(n.get("description"), keyword)
@@ -295,6 +329,17 @@ async def get_ai_instructions() -> str:
     return "\n".join(f"- {line[:400]}" for line in lines)[:3000]
 
 
+def _section_has(value: Any, wanted: Any) -> bool:
+    target = norm(wanted).replace("class", "").replace("section", "").replace(":", "").strip()
+    have = {s.strip() for s in norm(value).replace("section:", "").split(",") if s.strip()}
+    return bool(target) and target in have
+
+
+def _class_is(value: Any, wanted: Any) -> bool:
+    clean = lambda x: norm(x).replace("class", "").strip()
+    return clean(value) == clean(wanted)
+
+
 async def search_people(
     role: str | None = None,
     name: str | None = None,
@@ -310,9 +355,9 @@ async def search_people(
     if subject:
         people = [u for u in people if has(u.get("assignedSubject"), subject)]
     if class_level:
-        people = [u for u in people if norm(u.get("classLevel")) == norm(class_level)]
+        people = [u for u in people if _class_is(u.get("classLevel"), class_level)]
     if section:
-        people = [u for u in people if norm(u.get("section")) == norm(section)]
+        people = [u for u in people if _section_has(u.get("section"), section)]
     return sorted(people, key=lambda u: norm(u.get("fullName")))
 
 
@@ -323,26 +368,57 @@ async def _people_or_empty() -> list[dict]:
         return []
 
 
+def _count(node: Any) -> int:
+    if isinstance(node, dict):
+        return sum(1 for v in node.values() if v is not False and v is not None)
+    return size_of(node)
+
+
+async def _recent_posts(window: int) -> list[dict]:
+    try:
+        return await fs_query("posts", "createdAt", True, window)
+    except Exception:
+        data = await fs_get("posts")
+        return [{**v, "_id": k} for k, v in entries(data) if isinstance(v, dict)]
+
+
 async def search_posts(keyword: str | None = None, author: str | None = None, limit: Any = None) -> list[dict]:
-    posts_data, people = await asyncio.gather(fs_get("posts"), _people_or_empty())
+    n = min(max(to_int(limit, 5) or 5, 1), 10)
+    window = 150 if (keyword or author) else 60
+    posts_data, people = await asyncio.gather(_recent_posts(window), _people_or_empty())
     by_uid = {p["uid"]: p for p in people}
 
     posts: list[dict] = []
-    for p in arr(posts_data):
+    for p in posts_data:
         if not isinstance(p, dict) or norm(p.get("privacy") or "everyone") != "everyone":
             continue
         person = by_uid.get(p.get("authorUid")) or {}
-        images = [clean_url(u) for u in [p.get("imageUrl"), *arr(p.get("imageUrls"))]]
+        images = [_url_of(u) for u in [p.get("imageUrl"), *arr(p.get("imageUrls")), *arr(p.get("photos"))]]
+
+        comment_rows = sorted(
+            (c for c in arr(p.get("comments")) if isinstance(c, dict) and str(c.get("text") or "").strip()),
+            key=lambda c: to_int(c.get("createdAt")),
+        )
+        comment_items = [
+            {
+                "author": (by_uid.get(c.get("uid")) or {}).get("fullName") or "Unknown",
+                "text": str(c.get("text") or "")[:200],
+            }
+            for c in comment_rows[:5]
+        ]
+
         posts.append(
             {
-                "author": person.get("fullName") or "Unknown",
+                "post_id": str(p.get("postId") or p.get("_id") or ""),
+                "author": person.get("fullName") or p.get("authorName") or "Unknown",
                 "author_role": norm(person.get("role")) or "student",
                 "author_photo_url": clean_url(person.get("profileImageUrl")),
                 "text": str(p.get("text") or "")[:400],
                 "posted_on": _millis_to_date(p.get("createdAt")) if p.get("createdAt") else "",
                 "created": to_int(p.get("createdAt")),
-                "likes": size_of(p.get("likes")),
-                "comments": size_of(p.get("comments")),
+                "likes": _count(p.get("likes")),
+                "comments": _count(p.get("comments")),
+                "comment_items": comment_items,
                 "image_urls": list(dict.fromkeys(u for u in images if u))[:4],
             }
         )
@@ -352,5 +428,4 @@ async def search_posts(keyword: str | None = None, author: str | None = None, li
     if author:
         posts = [p for p in posts if has(p["author"], author)]
     posts.sort(key=lambda p: p["created"], reverse=True)
-    n = min(max(to_int(limit, 5) or 5, 1), 10)
     return posts[:n]

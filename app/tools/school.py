@@ -78,21 +78,26 @@ async def get_app_update_tool(args: dict[str, Any], ctx: ToolContext) -> ToolRes
 
 async def get_posts(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     posts = await search_posts(args.get("keyword"), args.get("author"), args.get("limit"))
+    shown = [u for p in posts for u in p["image_urls"]]
     return ToolResult(
         data={
             "count": len(posts),
             "posts": [
                 {
+                    "post_id": p["post_id"],
                     "author": p["author"],
+                    "role": p["author_role"],
                     "text": p["text"],
                     "posted_on": p["posted_on"],
                     "likes": p["likes"],
                     "comments": p["comments"],
-                    "has_images": len(p["image_urls"]) > 0,
+                    "top_comments": p["comment_items"],
+                    "image_urls": p["image_urls"],
                 }
                 for p in posts
             ],
         },
+        images=shown[:8],
     )
 
 

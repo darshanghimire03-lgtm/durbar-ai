@@ -108,7 +108,7 @@ async def _prepare(body: ChatRequest, request: Request) -> Prepared:
         system=system,
         history=_clean_history(body.history),
         message=message,
-        ctx=ToolContext(session_key=str(body.session_id or client_ip(request))[:100]),
+        ctx=ToolContext(session_key=str(body.session_id or client_ip(request))[:100], uid=identity.uid),
         who=_who(identity),
         blocked=blocked,
         image=image,

@@ -1,6 +1,6 @@
 from typing import Any
 
-from app.services.firebase import search_people
+from app.services.firebase import get_person, search_people
 from app.tools.base import ToolContext, ToolResult, definition
 from app.utils.text import ROLES
 
@@ -19,7 +19,12 @@ DEFINITIONS = [
             "class_level": {"type": "string", "description": "Class level, e.g. 11"},
             "section": {"type": "string", "description": "Section, e.g. A or B"},
         },
-    )
+    ),
+    definition(
+        "get_my_profile",
+        "Read the profile of the person chatting right now: their name, role, class, section and subject. Use "
+        "for questions like who am I, which is my class, my section, my role, my subject.",
+    ),
 ]
 
 
@@ -46,4 +51,13 @@ async def get_people(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     return ToolResult(data=data)
 
 
-HANDLERS = {"get_people": get_people}
+async def get_my_profile(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    if not ctx.uid:
+        return ToolResult(data={"error": "The account could not be verified. Ask the user to sign in again."})
+    person = await get_person(ctx.uid)
+    if not person:
+        return ToolResult(data={"error": "No profile was found for this account."})
+    return ToolResult(data=_public(person))
+
+
+HANDLERS = {"get_people": get_people, "get_my_profile": get_my_profile}

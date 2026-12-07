@@ -5,6 +5,7 @@ from typing import Any, Awaitable, Callable
 @dataclass
 class ToolContext:
     session_key: str
+    uid: str = ""
 
 
 @dataclass

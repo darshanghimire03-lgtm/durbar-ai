@@ -11,6 +11,7 @@ from app.services.admin import admin_enabled, admin_project_id, auth_headers
 
 _cache: dict[str, tuple[float, Any]] = {}
 _CACHE_LIMIT = 200
+SIMPLE_FIELD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PAGE_SIZE = 300
 MAX_PAGES = 20
 FRACTION = re.compile(r"(\.\d{6})\d+")
@@ -298,3 +299,75 @@ async def fs_query(
     if use_cache and get_settings().cache_ms > 0:
         _remember(key, rows)
     return rows
+
+
+
+def fs_invalidate() -> None:
+    _cache.clear()
+
+
+def encode_value(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {"nullValue": None}
+    if isinstance(value, bool):
+        return {"booleanValue": value}
+    if isinstance(value, int):
+        return {"integerValue": str(value)}
+    if isinstance(value, float):
+        return {"doubleValue": value}
+    if isinstance(value, str):
+        return {"stringValue": value}
+    if isinstance(value, (list, tuple)):
+        return {"arrayValue": {"values": [encode_value(v) for v in value]}}
+    if isinstance(value, dict):
+        return {"mapValue": {"fields": {str(k): encode_value(v) for k, v in value.items()}}}
+    return {"stringValue": str(value)}
+
+
+def field_path(parts: tuple[str, ...]) -> str:
+    return ".".join(
+        p if SIMPLE_FIELD.match(p) else "`" + p.replace("\\", "\\\\").replace("`", "\\`") + "`" for p in parts
+    )
+
+
+def _nest(values: dict[tuple[str, ...], Any]) -> dict[str, Any]:
+    root: dict[str, Any] = {}
+    for path, value in values.items():
+        node = root
+        for part in path[:-1]:
+            node = node.setdefault(part, {})
+        node[path[-1]] = value
+    return root
+
+
+def _document_segments(path: str) -> list[str]:
+    segments = _split(path)
+    if len(segments) < 2 or len(segments) % 2:
+        raise ValueError("Not a document path")
+    return segments
+
+
+async def fs_update(
+    path: str,
+    values: dict[tuple[str, ...], Any] | None = None,
+    delete: list[tuple[str, ...]] | None = None,
+) -> None:
+    segments = _document_segments(path)
+    values = values or {}
+    masks = [field_path(p) for p in [*values.keys(), *(delete or [])]]
+    if not masks:
+        raise ValueError("Nothing to update")
+    body = {"fields": {k: encode_value(v) for k, v in _nest(values).items()}}
+    params = {"updateMask.fieldPaths": masks, "currentDocument.exists": "true"}
+    res = await _request("PATCH", _url(segments), params=params, body=body)
+    if res.status_code != 200:
+        raise RuntimeError(f"Firestore {res.status_code} on update {'/'.join(segments)}: {_error_text(res)}")
+    fs_invalidate()
+
+
+async def fs_delete_doc(path: str) -> None:
+    segments = _document_segments(path)
+    res = await _request("DELETE", _url(segments), params={"currentDocument.exists": "true"})
+    if res.status_code != 200:
+        raise RuntimeError(f"Firestore {res.status_code} on delete {'/'.join(segments)}: {_error_text(res)}")
+    fs_invalidate()

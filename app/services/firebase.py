@@ -289,17 +289,17 @@ async def get_app_update() -> dict | None:
     }
 
 
-async def load_people() -> list[dict]:
-    data = await fs_get(get_settings().people_path)
+async def load_people(fresh: bool = False) -> list[dict]:
+    data = await fs_get(get_settings().people_path, use_cache=not fresh)
     return [
         {**u, "uid": u.get("uid") or key} for key, u in entries(data) if isinstance(u, dict)
     ]
 
 
-async def get_person(uid: str) -> dict | None:
+async def get_person(uid: str, fresh: bool = False) -> dict | None:
     if not uid or len(uid) > 128:
         return None
-    data = await fs_get(f"{get_settings().people_path.strip('/')}/{uid}")
+    data = await fs_get(f"{get_settings().people_path.strip('/')}/{uid}", use_cache=not fresh)
     return {**data, "uid": uid} if isinstance(data, dict) else None
 
 
@@ -346,8 +346,9 @@ async def search_people(
     subject: str | None = None,
     class_level: Any = None,
     section: Any = None,
+    fresh: bool = False,
 ) -> list[dict]:
-    people = await load_people()
+    people = await load_people(fresh)
     if role:
         people = [u for u in people if norm(u.get("role")) == norm(role)]
     if name:

@@ -53,10 +53,6 @@ def status_for(name: str, args: Any) -> str:
     return STATUS_TEXT.get(name, "Working on it...")
 
 
-def final_reply(content: str) -> str:
-    return clean_reply(content) or "Sorry, I could not answer that."
-
-
 def scrub_images(reply: str, allowed: set[str]) -> tuple[str, list[dict]]:
     kept: list[dict] = []
 
@@ -89,6 +85,7 @@ async def _converse(
 ) -> AsyncIterator[dict[str, Any]]:
     session = create_session(entry, system, history, message, image)
     allowed_images: set[str] = set()
+    found_images: list[dict] = []
 
     for _ in range(MAX_ROUNDS):
         cleaner = StreamCleaner()
@@ -109,7 +106,12 @@ async def _converse(
             yield {"type": "delta", "text": tail}
 
         if not calls:
-            reply, images = scrub_images(final_reply("".join(pieces)), allowed_images)
+            reply, images = scrub_images(clean_reply("".join(pieces)), allowed_images)
+            if not images and found_images:
+                extra = found_images[:4]
+                lines = [f"![{i['title']}]({i['url']})" for i in extra]
+                reply = (reply + "\n\n" if reply else "Here you go.\n\n") + "\n".join(lines)
+                images = extra
             body: dict[str, Any] = {"type": "done", "reply": reply or "Sorry, I could not answer that."}
             if images:
                 body["images"] = images
@@ -125,6 +127,13 @@ async def _converse(
             try:
                 response, tool_images = await _run_tool(call, ctx)
                 allowed_images.update(tool_images)
+                listed = response.get("images") if isinstance(response, dict) else None
+                for item in listed if isinstance(listed, list) else []:
+                    if isinstance(item, dict) and item.get("url") in tool_images:
+                        if all(f["url"] != item["url"] for f in found_images):
+                            found_images.append(
+                                {"url": item["url"], "title": str(item.get("title") or "photo")[:80]}
+                            )
             except Exception:
                 logger.exception("Tool %s failed", call.name)
                 response = {"error": "Failed to read data"}

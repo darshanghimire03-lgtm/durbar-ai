@@ -20,6 +20,7 @@ IMAGE_MD = re.compile(r"!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)"
 STATUS_TEXT = {
     "search_web": "Searching the web...",
     "read_webpage": "Reading the web page...",
+    "curl_website": "Fetching the website...",
     "read_pdf_notes": "Reading all the PDF notes...",
     "read_note_photos": "Reading the note photos...",
     "get_study_material": "Looking up study material...",
@@ -42,6 +43,9 @@ def status_for(name: str, args: Any) -> str:
     if name == "read_webpage":
         host = urlparse(str(data.get("url") or "")).hostname
         return f"Reading {host}..." if host else STATUS_TEXT[name]
+    if name == "curl_website":
+        host = urlparse(str(data.get("url") or "")).hostname
+        return f"Fetching {host}..." if host else STATUS_TEXT[name]
     return STATUS_TEXT.get(name, "Working on it...")
 
 
@@ -50,7 +54,6 @@ def final_reply(content: str) -> str:
 
 
 def scrub_images(reply: str, allowed: set[str]) -> tuple[str, list[dict]]:
-    """Keep only markdown images whose URL came from a tool result. Returns the text and the kept images."""
     kept: list[dict] = []
 
     def swap(match: re.Match) -> str:

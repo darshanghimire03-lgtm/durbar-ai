@@ -3,7 +3,7 @@ import ipaddress
 import json
 import re
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html import unescape
 from urllib.parse import quote, urljoin, urlparse, parse_qs
 
@@ -16,6 +16,38 @@ MAX_BYTES = 1_500_000
 MAX_TEXT = 6000
 MAX_REDIRECTS = 4
 BLOCKED_SUFFIXES = (".localhost", ".internal", ".local")
+MAX_RAW = 6000
+MAX_CANDIDATES = 24
+MAX_IMAGES = 8
+MAX_IMAGE_URL = 600
+MIN_IMAGE_BYTES = 2000
+MAX_IMAGE_BYTES = 12_000_000
+IMAGE_TIMEOUT = 8
+IMAGE_BUDGET = 12.0
+IMAGE_CONCURRENCY = 6
+CURL_HEADERS = (
+    "server",
+    "content-type",
+    "content-length",
+    "content-language",
+    "content-encoding",
+    "last-modified",
+    "cache-control",
+    "etag",
+    "date",
+    "location",
+    "x-powered-by",
+)
+OG_KEYS = ("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src")
+LAZY_KEYS = ("data-src", "data-original", "data-lazy-src", "data-lazy", "data-url", "src")
+SKIP_IMAGE = re.compile(
+    r"(?:pixel|spacer|1x1|blank\.|tracking|beacon|sprite|favicon|emoji|spinner|loading\.|placeholder|/ads?/)", re.I
+)
+IMAGE_TYPE = re.compile(r"^image/(?:jpe?g|png|webp|gif)\b")
+BINARY_TYPE = re.compile(r"^(?:image|video|audio)/|pdf|zip|octet-stream|font")
+ATTR_RE = re.compile(r"""([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
+TAG_RE = re.compile(r"<(img|source|meta)\b[^>]*>", re.I | re.S)
+BASE_RE = re.compile(r"<base\b[^>]*>", re.I | re.S)
 
 
 class WebError(Exception):
@@ -28,6 +60,10 @@ class Fetched:
     status: int
     content_type: str
     text: str
+    url: str = ""
+    size: int = 0
+    headers: dict = field(default_factory=dict)
+    redirects: list = field(default_factory=list)
 
 
 def _is_private(address: str) -> bool:
@@ -72,32 +108,44 @@ async def _assert_public(raw: str) -> httpx.URL:
     return url
 
 
-async def _safe_fetch(raw: str) -> Fetched:
+async def _safe_fetch(raw: str, method: str = "GET") -> Fetched:
     target = raw
     client = get_client()
+    redirects: list[str] = []
     for _ in range(MAX_REDIRECTS + 1):
         url = await _assert_public(target)
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "text/html,text/plain,application/json;q=0.8,*/*;q=0.5",
         }
-        async with client.stream("GET", url, headers=headers, timeout=12) as res:
+        async with client.stream(method, url, headers=headers, timeout=12) as res:
             location = res.headers.get("location")
             if 300 <= res.status_code < 400 and location:
                 target = str(url.join(location))
+                redirects.append(target)
                 continue
+            content_type = res.headers.get("content-type", "").lower()
+            declared = res.headers.get("content-length", "")
+            shown = {k: res.headers[k][:200] for k in CURL_HEADERS if k in res.headers}
             chunks: list[bytes] = []
             size = 0
-            async for chunk in res.aiter_bytes():
-                size += len(chunk)
-                chunks.append(chunk)
-                if size > MAX_BYTES:
-                    break
+            if method != "HEAD" and not BINARY_TYPE.search(content_type):
+                async for chunk in res.aiter_bytes():
+                    size += len(chunk)
+                    chunks.append(chunk)
+                    if size > MAX_BYTES:
+                        break
+            elif declared.isdigit():
+                size = int(declared)
             return Fetched(
                 ok=res.is_success,
                 status=res.status_code,
-                content_type=res.headers.get("content-type", "").lower(),
+                content_type=content_type,
                 text=b"".join(chunks).decode("utf-8", errors="replace"),
+                url=str(url),
+                size=size,
+                headers=shown,
+                redirects=redirects,
             )
     raise WebError("Too many redirects")
 
@@ -177,7 +225,7 @@ async def _wikipedia(query: str, limit: int) -> list[dict]:
 
 async def search_web(query: str, limit: object = None) -> dict:
     try:
-        n = min(max(int(float(limit)), 1), 8)  # type: ignore[arg-type]
+        n = min(max(int(float(limit)), 1), 8)
     except (TypeError, ValueError):
         n = 5
     for source, engine in (("duckduckgo", _duckduckgo), ("wikipedia", _wikipedia)):
@@ -190,16 +238,226 @@ async def search_web(query: str, limit: object = None) -> dict:
     return {"source": "none", "results": []}
 
 
-async def read_page(raw: str) -> dict:
+def _attrs(tag: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in ATTR_RE.finditer(tag):
+        value = m.group(2) if m.group(2) is not None else m.group(3) if m.group(3) is not None else m.group(4)
+        out[m.group(1).lower()] = unescape(value or "")
+    return out
+
+
+def _pick_srcset(value: str) -> str:
+    best, best_weight = "", -1.0
+    for part in re.split(r",\s+", value.strip()):
+        bits = part.strip().split()
+        if not bits:
+            continue
+        weight = 0.0
+        if len(bits) > 1:
+            m = re.match(r"([\d.]+)[wx]$", bits[1])
+            if m:
+                try:
+                    weight = float(m.group(1))
+                except ValueError:
+                    weight = 0.0
+        if weight > best_weight:
+            best, best_weight = bits[0], weight
+    return best
+
+
+def _tiny(attrs: dict[str, str]) -> bool:
+    for key in ("width", "height"):
+        value = attrs.get(key, "").strip()
+        if value.isdigit() and int(value) <= 48:
+            return True
+    return False
+
+
+def _clean_image_url(raw: str, base: str) -> str:
+    raw = (raw or "").strip()
+    if not raw or raw.lower().startswith(("data:", "blob:", "javascript:")):
+        return ""
+    try:
+        full = urljoin(base, raw)
+        parsed = urlparse(full)
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    full = full.split("#")[0]
+    if len(full) > MAX_IMAGE_URL or parsed.path.lower().endswith((".svg", ".ico", ".cur")):
+        return ""
+    if SKIP_IMAGE.search(full):
+        return ""
+    return (
+        full.replace(" ", "%20")
+        .replace("(", "%28")
+        .replace(")", "%29")
+        .replace("<", "%3C")
+        .replace(">", "%3E")
+        .replace('"', "%22")
+    )
+
+
+def _alt_text(value: str) -> str:
+    text = _strip(value).replace("[", "").replace("]", "")
+    return text[:80] or "image"
+
+
+def extract_images(html: str, base_url: str) -> list[dict]:
+    cleaned = re.sub(r"<(script|style)\b.*?</\1>", " ", html, flags=re.I | re.S)
+    cleaned = re.sub(r"<!--.*?-->", " ", cleaned, flags=re.S)
+    base = base_url
+    base_tag = BASE_RE.search(cleaned)
+    if base_tag:
+        href = _attrs(base_tag.group(0)).get("href")
+        if href:
+            base = urljoin(base_url, href)
+
+    lead: list[tuple[str, str]] = []
+    body: list[tuple[str, str]] = []
+    for m in TAG_RE.finditer(cleaned):
+        name = m.group(1).lower()
+        attrs = _attrs(m.group(0))
+        if name == "meta":
+            key = (attrs.get("property") or attrs.get("name") or "").lower()
+            if key in OG_KEYS:
+                lead.append((attrs.get("content", ""), ""))
+            continue
+        if name == "img" and _tiny(attrs):
+            continue
+        source = _pick_srcset(attrs.get("srcset") or attrs.get("data-srcset") or "")
+        if not source and name == "img":
+            for key in LAZY_KEYS:
+                if attrs.get(key, "").strip():
+                    source = attrs[key]
+                    break
+        if source:
+            body.append((source, attrs.get("alt", "")))
+
+    found: dict[str, dict] = {}
+    for raw, alt in lead + body:
+        url = _clean_image_url(raw, base)
+        if not url:
+            continue
+        title = _alt_text(alt)
+        if url in found:
+            if found[url]["title"] == "image" and title != "image":
+                found[url]["title"] = title
+            continue
+        if len(found) < MAX_CANDIDATES:
+            found[url] = {"url": url, "title": title}
+    return list(found.values())
+
+
+async def _probe_image(raw: str) -> bool:
+    client = get_client()
+    target = raw
+    for _ in range(MAX_REDIRECTS + 1):
+        url = await _assert_public(target)
+        headers = {"User-Agent": USER_AGENT, "Accept": "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5"}
+        async with client.stream("GET", url, headers=headers, timeout=IMAGE_TIMEOUT) as res:
+            location = res.headers.get("location")
+            if 300 <= res.status_code < 400 and location:
+                target = str(url.join(location))
+                continue
+            kind = res.headers.get("content-type", "").lower()
+            if not res.is_success or not IMAGE_TYPE.match(kind):
+                return False
+            length = res.headers.get("content-length", "")
+            if length.isdigit() and not (MIN_IMAGE_BYTES <= int(length) <= MAX_IMAGE_BYTES):
+                return False
+            return True
+    return False
+
+
+async def verify_images(items: list[dict], limit: int = MAX_IMAGES) -> list[dict]:
+    if not items:
+        return []
+    gate = asyncio.Semaphore(IMAGE_CONCURRENCY)
+
+    async def check(item: dict) -> bool:
+        async with gate:
+            try:
+                return await _probe_image(item["url"])
+            except Exception:
+                return False
+
+    tasks = [asyncio.create_task(check(i)) for i in items]
+    done, pending = await asyncio.wait(tasks, timeout=IMAGE_BUDGET)
+    for task in pending:
+        task.cancel()
+    good = [i for i, t in zip(items, tasks) if t in done and not t.cancelled() and t.result()]
+    return good[:limit]
+
+
+def _is_html(res: Fetched) -> bool:
+    return "html" in res.content_type or "<html" in res.text[:500].lower()
+
+
+def _page_title(html: str) -> str:
+    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+    return _strip(m.group(1))[:160] if m else ""
+
+
+async def _direct_image(raw: str) -> dict:
+    url = _clean_image_url(raw, raw)
+    good = await verify_images([{"url": url, "title": "image"}]) if url else []
+    if not good:
+        raise WebError("The image could not be loaded")
+    return {"url": raw, "title": "Image", "text": "", "images": good, "note": "This link is a picture."}
+
+
+async def read_page(raw: str, with_images: bool = True) -> dict:
     res = await _safe_fetch(raw)
     if not res.ok:
         raise WebError(f"Page returned {res.status}")
+    if IMAGE_TYPE.match(res.content_type):
+        return await _direct_image(raw)
     if res.content_type and not re.search(r"text/|json|xml", res.content_type):
         raise WebError("Not a readable text page")
-    is_html = "html" in res.content_type or "<html" in res.text[:500].lower()
-    title = ""
-    if is_html:
-        m = re.search(r"<title[^>]*>(.*?)</title>", res.text, re.I | re.S)
-        title = _strip(m.group(1)) if m else ""
+    is_html = _is_html(res)
+    title = _page_title(res.text) if is_html else ""
     text = html_to_text(res.text) if is_html else res.text.strip()
-    return {"url": raw, "title": title[:160], "text": text[:MAX_TEXT]}
+    page: dict = {"url": raw, "title": title, "text": text[:MAX_TEXT]}
+    if is_html and with_images:
+        page["images"] = await verify_images(extract_images(res.text, res.url or raw))
+    return page
+
+
+async def curl_page(raw: str, method: str = "GET", raw_body: bool = False, with_images: bool = True) -> dict:
+    verb = "HEAD" if str(method or "").strip().upper() == "HEAD" else "GET"
+    res = await _safe_fetch(raw, verb)
+    out: dict = {
+        "method": verb,
+        "url": raw,
+        "final_url": res.url,
+        "status": res.status,
+        "ok": res.ok,
+        "content_type": res.content_type,
+        "size_bytes": res.size,
+        "redirects": res.redirects,
+        "headers": res.headers,
+    }
+    if verb == "HEAD" or not res.ok:
+        return out
+    if IMAGE_TYPE.match(res.content_type):
+        try:
+            out["images"] = (await _direct_image(raw))["images"]
+        except WebError:
+            out["images"] = []
+        return out
+    if BINARY_TYPE.search(res.content_type):
+        out["body"] = ""
+        return out
+    if raw_body:
+        out["body"] = res.text[:MAX_RAW]
+        out["truncated"] = len(res.text) > MAX_RAW
+    elif _is_html(res):
+        out["title"] = _page_title(res.text)
+        out["text"] = html_to_text(res.text)[:MAX_TEXT]
+    else:
+        out["body"] = res.text.strip()[:MAX_TEXT]
+    if with_images and _is_html(res):
+        out["images"] = await verify_images(extract_images(res.text, res.url or raw))
+    return out

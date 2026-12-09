@@ -12,6 +12,8 @@ import httpx
 from app.core.http import get_client
 
 USER_AGENT = "Mozilla/5.0 (compatible; DurbarAI/2.0)"
+WIKI_AGENT = "DurbarAI/2.0 (Durbar school study app; python-httpx)"
+WIKI_HOSTS = ("wikipedia.org", "wikimedia.org", "wikidata.org")
 MAX_BYTES = 1_500_000
 MAX_TEXT = 6000
 MAX_REDIRECTS = 4
@@ -44,7 +46,8 @@ LAZY_KEYS = ("data-src", "data-original", "data-lazy-src", "data-lazy", "data-ur
 SKIP_IMAGE = re.compile(
     r"(?:pixel|spacer|1x1|blank\.|tracking|beacon|sprite|favicon|emoji|spinner|loading\.|placeholder|/ads?/"
     r"|commons-logo|wikimedia-logo|wikidata|wiktionary|wikiquote|wikisource|wikibooks|wikiversity|wikinews"
-    r"|ambox|padlock|question_book|edit-clear|increase2|decrease2|steady\.|symbol_|oojs|centralautologin)",
+    r"|ambox|padlock|question_book|edit-clear|increase2|decrease2|steady\.|symbol_|oojs|centralautologin"
+    r"|/static/|wikimedia-button|poweredby|mediawiki|apple-touch)",
     re.I,
 )
 THUMB_PX = re.compile(r"/(\d+)px-[^/]+$")
@@ -69,6 +72,10 @@ class Fetched:
     size: int = 0
     headers: dict = field(default_factory=dict)
     redirects: list = field(default_factory=list)
+
+
+def _agent(host: str | None) -> str:
+    return WIKI_AGENT if (host or "").lower().endswith(WIKI_HOSTS) else USER_AGENT
 
 
 def _is_private(address: str) -> bool:
@@ -120,7 +127,7 @@ async def _safe_fetch(raw: str, method: str = "GET") -> Fetched:
     for _ in range(MAX_REDIRECTS + 1):
         url = await _assert_public(target)
         headers = {
-            "User-Agent": USER_AGENT,
+            "User-Agent": _agent(url.host),
             "Accept": "text/html,text/plain,application/json;q=0.8,*/*;q=0.5",
         }
         async with client.stream(method, url, headers=headers, timeout=12) as res:
@@ -363,7 +370,7 @@ async def _probe_image(raw: str) -> bool:
     target = raw
     for _ in range(MAX_REDIRECTS + 1):
         url = await _assert_public(target)
-        headers = {"User-Agent": USER_AGENT, "Accept": "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5"}
+        headers = {"User-Agent": _agent(url.host), "Accept": "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5"}
         async with client.stream("GET", url, headers=headers, timeout=IMAGE_TIMEOUT) as res:
             location = res.headers.get("location")
             if 300 <= res.status_code < 400 and location:

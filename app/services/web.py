@@ -20,7 +20,8 @@ MAX_RAW = 6000
 MAX_CANDIDATES = 24
 MAX_IMAGES = 8
 MAX_IMAGE_URL = 600
-MIN_IMAGE_BYTES = 2000
+MIN_IMAGE_BYTES = 6000
+MIN_THUMB_PX = 150
 MAX_IMAGE_BYTES = 12_000_000
 IMAGE_TIMEOUT = 8
 IMAGE_BUDGET = 12.0
@@ -41,8 +42,12 @@ CURL_HEADERS = (
 OG_KEYS = ("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src")
 LAZY_KEYS = ("data-src", "data-original", "data-lazy-src", "data-lazy", "data-url", "src")
 SKIP_IMAGE = re.compile(
-    r"(?:pixel|spacer|1x1|blank\.|tracking|beacon|sprite|favicon|emoji|spinner|loading\.|placeholder|/ads?/)", re.I
+    r"(?:pixel|spacer|1x1|blank\.|tracking|beacon|sprite|favicon|emoji|spinner|loading\.|placeholder|/ads?/"
+    r"|commons-logo|wikimedia-logo|wikidata|wiktionary|wikiquote|wikisource|wikibooks|wikiversity|wikinews"
+    r"|ambox|padlock|question_book|edit-clear|increase2|decrease2|steady\.|symbol_|oojs|centralautologin)",
+    re.I,
 )
+THUMB_PX = re.compile(r"/(\d+)px-[^/]+$")
 IMAGE_TYPE = re.compile(r"^image/(?:jpe?g|png|webp|gif)\b")
 BINARY_TYPE = re.compile(r"^(?:image|video|audio)/|pdf|zip|octet-stream|font")
 ATTR_RE = re.compile(r"""([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""")
@@ -268,7 +273,7 @@ def _pick_srcset(value: str) -> str:
 def _tiny(attrs: dict[str, str]) -> bool:
     for key in ("width", "height"):
         value = attrs.get(key, "").strip()
-        if value.isdigit() and int(value) <= 48:
+        if value.isdigit() and int(value) <= 64:
             return True
     return False
 
@@ -288,6 +293,9 @@ def _clean_image_url(raw: str, base: str) -> str:
     if len(full) > MAX_IMAGE_URL or parsed.path.lower().endswith((".svg", ".ico", ".cur")):
         return ""
     if SKIP_IMAGE.search(full):
+        return ""
+    thumb = THUMB_PX.search(parsed.path)
+    if thumb and int(thumb.group(1)) < MIN_THUMB_PX:
         return ""
     return (
         full.replace(" ", "%20")

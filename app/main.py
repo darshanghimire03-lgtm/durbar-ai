@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app import __version__
+from app.api.mock import router as mock_router
 from app.api.routes import router
 from app.config import get_settings
 from app.core.errors import AppError
@@ -72,3 +73,4 @@ async def unhandled_error_handler(_: Request, exc: Exception) -> JSONResponse:
 
 
 app.include_router(router)
+app.include_router(mock_router)

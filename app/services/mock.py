@@ -2,7 +2,10 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
+import unicodedata
+from difflib import SequenceMatcher
 from typing import Any, AsyncIterator
 
 from app.config import get_settings
@@ -137,7 +140,22 @@ def _parse(line: str) -> dict | None:
     }
 
 
-async def generate_mock(subject: str, unit: str, count: int) -> AsyncIterator[dict[str, Any]]:
+def _normalize(text: str) -> str:
+    kept = (c for c in text.lower() if c.isalnum() or c.isspace() or unicodedata.category(c)[0] == "M")
+    return " ".join("".join(kept).split())
+
+
+def _repeated(question: str, seen: list[str]) -> bool:
+    new = _normalize(question)
+    numbers = re.findall(r"\d+", new)
+    return any(
+        new == old
+        or (numbers == re.findall(r"\d+", old) and SequenceMatcher(None, new, old).ratio() >= 0.88)
+        for old in seen
+    )
+
+
+async def generate_mock(subject: str, unit: str, count: int, exclude: list[str]) -> AsyncIterator[dict[str, Any]]:
     started = time.monotonic()
     yield {"type": "status", "text": f"Searching {subject} notes..."}
 
@@ -165,8 +183,25 @@ async def generate_mock(subject: str, unit: str, count: int) -> AsyncIterator[di
         return
 
     yield {"type": "status", "text": "Writing questions..."}
-    prompt = f"Write {count} different questions for {subject}.\n\nMATERIAL:\n{material}"
-    sent: set[str] = set()
+    prompt = f"Write {count + 4} different questions for {subject}.\n\nMATERIAL:\n{material}"
+    if exclude:
+        asked = "\n".join(f"- {' '.join(q.split())[:150]}" for q in exclude[-100:])
+        prompt += (
+            "\n\nALREADY ASKED (do not repeat or reword any of these, "
+            f"test different facts or ideas):\n{asked}"
+        )
+
+    seen = [_normalize(q) for q in exclude]
+    sent = 0
+
+    def accept(line: str) -> dict | None:
+        nonlocal sent
+        item = _parse(line)
+        if not item or sent >= count or _repeated(item["question"], seen):
+            return None
+        seen.append(_normalize(item["question"]))
+        sent += 1
+        return {"type": "question", "number": sent, **item}
 
     models = sorted(available_models(), key=lambda m: m.provider != "gemini")
     for entry in models:
@@ -176,22 +211,18 @@ async def generate_mock(subject: str, unit: str, count: int) -> AsyncIterator[di
                 buffer += delta
                 *lines, buffer = buffer.split("\n")
                 for line in lines:
-                    item = _parse(line)
-                    if item and item["question"] not in sent and len(sent) < count:
-                        sent.add(item["question"])
-                        yield {"type": "question", "number": len(sent), **item}
-                if len(sent) >= count or time.monotonic() - started > TOTAL_SECONDS:
+                    if event := accept(line):
+                        yield event
+                if sent >= count or time.monotonic() - started > TOTAL_SECONDS:
                     break
-            item = _parse(buffer)
-            if item and item["question"] not in sent and len(sent) < count:
-                sent.add(item["question"])
-                yield {"type": "question", "number": len(sent), **item}
+            if event := accept(buffer):
+                yield event
         except LLMError as exc:
             logger.warning("Mock model %s failed: %s", entry.id, exc)
         if sent or time.monotonic() - started > TOTAL_SECONDS:
             break
 
     if sent:
-        yield {"type": "done", "total": len(sent)}
+        yield {"type": "done", "total": sent}
     else:
-        yield {"type": "error", "error": "Questions could not be generated. Please try again."}
+        yield {"type": "error", "error": "No new questions could be generated. Please try again."}
